@@ -76,7 +76,6 @@ fi
 sud rm -f "$shot" 2>/dev/null
 "#;
 
-const MAX_CONCURRENT: usize = 8;
 const SSH_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub async fn run_loop(
@@ -86,40 +85,52 @@ pub async fn run_loop(
     auth: SharedAuth,
 ) {
     loop {
+        // interval = full cycle period: sweep time counts against it,
+        // so "15s" really means a refresh every ~15s
+        let start = std::time::Instant::now();
+        let gen_before = auth::generation(&auth);
         sweep(&hosts, &state, &auth).await;
+        let gen_now = auth::generation(&auth);
         // sleep in 1s ticks so UI changes to the interval take effect promptly
-        let mut waited = 0u64;
-        loop {
+        // and an auth-mode change triggers an immediate re-sweep — including
+        // one that landed mid-sweep (gen_now != gen_before skips the sleep)
+        while gen_now == gen_before {
             let target = sweep_secs.load(Ordering::Relaxed).max(5);
-            if waited >= target {
+            if start.elapsed().as_secs() >= target || auth::generation(&auth) != gen_now {
                 break;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            waited += 1;
         }
     }
 }
 
 async fn sweep(hosts: &[String], state: &SharedState, auth: &SharedAuth) {
-    for chunk in hosts.chunks(MAX_CONCURRENT) {
-        let mut set = tokio::task::JoinSet::new();
-        for host in chunk {
-            let host = host.clone();
-            let state = state.clone();
-            let auth = auth.clone();
-            set.spawn(async move {
-                if let Err(e) = poll_host(&host, &state, &auth).await {
-                    state.write().await.entry(host).or_default().last_error = Some(e);
-                }
-            });
-        }
-        while set.join_next().await.is_some() {}
+    // all hosts polled concurrently — each is a different machine, so
+    // sweep time is just the slowest single poll (~20s worst case)
+    let mut set = tokio::task::JoinSet::new();
+    for host in hosts {
+        let host = host.clone();
+        let state = state.clone();
+        let auth = auth.clone();
+        set.spawn(async move {
+            if let Err((e, unreachable)) = poll_host(&host, &state, &auth).await {
+                let mut guard = state.write().await;
+                let entry = guard.entry(host).or_default();
+                entry.last_error = Some(e);
+                entry.unreachable = unreachable;
+            }
+        });
     }
+    while set.join_next().await.is_some() {}
 }
 
-async fn poll_host(host: &str, state: &SharedState, auth_shared: &SharedAuth) -> Result<(), String> {
+async fn poll_host(
+    host: &str,
+    state: &SharedState,
+    auth_shared: &SharedAuth,
+) -> Result<(), (String, bool)> {
     let mode = auth::mode(auth_shared);
-    let plan = auth::plan(&mode, host)?;
+    let plan = auth::plan(&mode, host).map_err(|e| (e, false))?;
 
     let mut cmd = tokio::process::Command::new("ssh");
     cmd.args(&plan.args)
@@ -133,7 +144,7 @@ async fn poll_host(host: &str, state: &SharedState, auth_shared: &SharedAuth) ->
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (e.to_string(), false))?;
 
     use tokio::io::AsyncWriteExt;
     if let Some(mut stdin) = child.stdin.take() {
@@ -144,8 +155,8 @@ async fn poll_host(host: &str, state: &SharedState, auth_shared: &SharedAuth) ->
 
     let out = tokio::time::timeout(SSH_TIMEOUT, child.wait_with_output())
         .await
-        .map_err(|_| "machine off or unreachable".to_string())?
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| ("machine off or unreachable".to_string(), true))?
+        .map_err(|e| (e.to_string(), false))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -164,7 +175,7 @@ async fn poll_host(host: &str, state: &SharedState, auth_shared: &SharedAuth) ->
             auth::fail(auth_shared);
         }
         // friendly message for the common "machine is off/asleep" cases
-        let msg = if [
+        let unreachable = [
             "No route to host",
             "Connection refused",
             "Connection timed out",
@@ -173,13 +184,13 @@ async fn poll_host(host: &str, state: &SharedState, auth_shared: &SharedAuth) ->
             "Network is unreachable",
         ]
         .iter()
-        .any(|p| raw.contains(p))
-        {
+        .any(|p| raw.contains(p));
+        let msg = if unreachable {
             "machine off or unreachable".to_string()
         } else {
             format!("ssh exit {}: {}", out.status, raw)
         };
-        return Err(msg);
+        return Err((msg, unreachable));
     }
 
     let stdout = out.stdout;
@@ -194,7 +205,7 @@ async fn poll_host(host: &str, state: &SharedState, auth_shared: &SharedAuth) ->
     let header_end = stdout
         .iter()
         .position(|&b| b == b'\n')
-        .ok_or("no status line")?;
+        .ok_or_else(|| ("no status line".to_string(), false))?;
     let header = String::from_utf8_lossy(&stdout[..header_end]).to_string();
 
     let (user, idle_hint) = parse_status(&header);

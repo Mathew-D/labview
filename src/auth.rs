@@ -22,6 +22,9 @@ pub struct AuthShared {
     pub mode: AuthMode,
     /// collector sets this when ssh reports an auth failure
     pub failed: bool,
+    /// incremented on every mode change so the collector can
+    /// re-sweep immediately instead of waiting out the interval
+    pub generation: u64,
 }
 
 pub type SharedAuth = Arc<Mutex<AuthShared>>;
@@ -33,7 +36,12 @@ pub fn mode(auth: &SharedAuth) -> AuthMode {
 pub fn set_mode(auth: &SharedAuth, m: AuthMode) {
     if let Ok(mut g) = auth.lock() {
         g.mode = m;
+        g.generation += 1;
     }
+}
+
+pub fn generation(auth: &SharedAuth) -> u64 {
+    auth.lock().map(|g| g.generation).unwrap_or(0)
 }
 
 pub fn fail(auth: &SharedAuth) {

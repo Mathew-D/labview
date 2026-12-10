@@ -16,6 +16,8 @@ pub struct MachineState {
     pub idle_hint: Option<bool>,
     pub updated: Option<SystemTime>,
     pub last_error: Option<String>,
+    /// machine was unreachable (off/asleep/network) vs other errors
+    pub unreachable: bool,
 }
 
 pub type SharedState = Arc<RwLock<HashMap<String, MachineState>>>;

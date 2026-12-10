@@ -30,6 +30,8 @@ pub struct LabViewApp {
     login_dismissed: bool,
     login_user: String,
     login_pass: String,
+    hide_logged_out: bool,
+    hide_off: bool,
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -37,8 +39,8 @@ fn settings_path() -> Option<std::path::PathBuf> {
         .map(|h| std::path::PathBuf::from(h).join(".config/labview/settings"))
 }
 
-fn load_settings() -> (usize, u64) {
-    let (mut cols, mut sweep) = (6usize, 30u64);
+fn load_settings() -> (usize, u64, bool, bool) {
+    let (mut cols, mut sweep, mut hide, mut hide_off) = (6usize, 30u64, false, false);
     if let Some(p) = settings_path() {
         if let Ok(s) = std::fs::read_to_string(p) {
             for line in s.lines() {
@@ -46,21 +48,29 @@ fn load_settings() -> (usize, u64) {
                     match k {
                         "cols" => cols = v.parse().unwrap_or(cols),
                         "sweep" => sweep = v.parse().unwrap_or(sweep),
+                        "hide" => hide = v == "1",
+                        "off" => hide_off = v == "1",
                         _ => {}
                     }
                 }
             }
         }
     }
-    (cols, sweep)
+    (cols, sweep, hide, hide_off)
 }
 
-fn save_settings(cols: usize, sweep: u64) {
+fn save_settings(cols: usize, sweep: u64, hide: bool, hide_off: bool) {
     if let Some(p) = settings_path() {
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let _ = std::fs::write(p, format!("cols={cols}\nsweep={sweep}\n"));
+        let _ = std::fs::write(
+            p,
+            format!(
+                "cols={cols}\nsweep={sweep}\nhide={}\noff={}\n",
+                hide as u8, hide_off as u8
+            ),
+        );
     }
 }
 
@@ -71,7 +81,7 @@ impl LabViewApp {
         auth: SharedAuth,
         _cc: &eframe::CreationContext<'_>,
     ) -> Self {
-        let (cols, saved_sweep) = load_settings();
+        let (cols, saved_sweep, hide, hide_off) = load_settings();
         // env var / CLI takes precedence over saved setting
         if std::env::var("LABVIEW_SWEEP_SECS").is_err() {
             sweep_secs.store(saved_sweep.max(5), Ordering::Relaxed);
@@ -90,6 +100,8 @@ impl LabViewApp {
             login_dismissed: false,
             login_user: String::new(),
             login_pass: String::new(),
+            hide_logged_out: hide,
+            hide_off: hide_off,
         }
     }
 
@@ -295,7 +307,12 @@ impl eframe::App for LabViewApp {
                                 .selectable_value(&mut self.cols, c, format!("{c} cols"))
                                 .changed()
                             {
-                                save_settings(self.cols, self.sweep_secs.load(Ordering::Relaxed));
+                                save_settings(
+                                    self.cols,
+                                    self.sweep_secs.load(Ordering::Relaxed),
+                                    self.hide_logged_out,
+                                    self.hide_off,
+                                );
                             }
                         }
                     });
@@ -309,10 +326,32 @@ impl eframe::App for LabViewApp {
                                 .clicked()
                             {
                                 self.sweep_secs.store(s, Ordering::Relaxed);
-                                save_settings(self.cols, s);
+                                save_settings(self.cols, s, self.hide_logged_out, self.hide_off);
                             }
                         }
                     });
+                if ui
+                    .checkbox(&mut self.hide_logged_out, "hide logged out")
+                    .changed()
+                {
+                    save_settings(
+                        self.cols,
+                        self.sweep_secs.load(Ordering::Relaxed),
+                        self.hide_logged_out,
+                        self.hide_off,
+                    );
+                }
+                if ui
+                    .checkbox(&mut self.hide_off, "hide off")
+                    .changed()
+                {
+                    save_settings(
+                        self.cols,
+                        self.sweep_secs.load(Ordering::Relaxed),
+                        self.hide_logged_out,
+                        self.hide_off,
+                    );
+                }
                 ui.separator();
                 match auth::mode(&self.auth) {
                     AuthMode::Key => {
@@ -366,7 +405,16 @@ impl eframe::App for LabViewApp {
             });
         });
 
-        let mut hosts: Vec<String> = snapshot.iter().map(|(h, _)| h.clone()).collect();
+        // hide machines that polled fine but have no logged-in session,
+        // and/or machines that are off/unreachable
+        let mut hosts: Vec<String> = snapshot
+            .iter()
+            .filter(|(_, m)| {
+                !(self.hide_logged_out && m.user.is_none() && m.last_error.is_none())
+                    && !(self.hide_off && m.unreachable)
+            })
+            .map(|(h, _)| h.clone())
+            .collect();
         hosts.sort();
         let map: HashMap<String, MachineState> = snapshot.into_iter().collect();
 
@@ -386,23 +434,13 @@ impl eframe::App for LabViewApp {
                             // (8px) between children — don't add manual spacing
                             let tile_w = ((avail_w - 8.0 * (cols - 1.0)) / cols).max(100.0);
                             for row in hosts.chunks(self.cols.max(1)) {
-                                let row_resp = ui.horizontal(|ui| {
+                                ui.horizontal(|ui| {
                                     for host in row {
                                         if let Some(m) = map.get(host) {
                                             self.cell(ui, host, m, tile_w);
                                         }
                                     }
                                 });
-                                if row_resp.response.rect.width() > avail_w + 1.0 {
-                                    eprintln!(
-                                        "ROW OVERFLOW: w={:.1} avail={:.1} tile_w={:.1} cols={} rect={:?}",
-                                        row_resp.response.rect.width(),
-                                        avail_w,
-                                        tile_w,
-                                        self.cols,
-                                        row_resp.response.rect,
-                                    );
-                                }
                             }
                         });
                 });
