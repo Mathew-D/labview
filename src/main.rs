@@ -18,6 +18,8 @@ pub struct MachineState {
     pub last_error: Option<String>,
     /// machine was unreachable (off/asleep/network) vs other errors
     pub unreachable: bool,
+    /// windows the user excluded from screen capture (KDE "Hide from Screencast")
+    pub hidden_windows: u32,
 }
 
 pub type SharedState = Arc<RwLock<HashMap<String, MachineState>>>;

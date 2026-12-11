@@ -39,7 +39,7 @@ for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); d
 done
 
 if [ -z "$user" ]; then
-  printf 'LABVIEW_STATUS user= idle=no\n'
+  printf 'LABVIEW_STATUS user= idle=no excl=0\n'
   exit 0
 fi
 
@@ -60,7 +60,41 @@ for sock in "${socks[@]}"; do
   if [ -s "$shot" ]; then ok=1; break; fi
 done
 
-printf 'LABVIEW_STATUS user=%s idle=%s\n' "$user" "$idle_hint"
+# count windows the user excluded from screen capture
+# (KDE "Hide from Screencast" -> KWin excludeFromCapture property)
+excl=0
+if command -v qdbus >/dev/null 2>&1; then
+  probe="/tmp/labview-kwinprobe.js"
+  cat > "$probe" <<'JSEOF'
+var n = 0, first = "";
+var ws = workspace.stackingOrder;
+for (var i = 0; i < ws.length; i++) {
+  var c = ws[i];
+  if (c.excludeFromCapture === true) {
+    n++;
+    if (!first) first = c.caption || c.resourceClass || "?";
+  }
+}
+print("LABVIEW_EXCL n=" + n + " first=" + first);
+JSEOF
+  chmod 644 "$probe" 2>/dev/null
+  bus="unix:path=/run/user/$uid/bus"
+  sud -u "$user" env DBUS_SESSION_BUS_ADDRESS="$bus" \
+    qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript labviewprobe >/dev/null 2>&1
+  sud -u "$user" env DBUS_SESSION_BUS_ADDRESS="$bus" \
+    qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "$probe" labviewprobe >/dev/null 2>&1
+  sud -u "$user" env DBUS_SESSION_BUS_ADDRESS="$bus" \
+    qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.start >/dev/null 2>&1
+  sleep 1
+  exclline=$(sud journalctl "_UID=$uid" --since "-4 sec" -o cat --no-pager 2>/dev/null | grep 'LABVIEW_EXCL' | tail -1)
+  excl=$(printf '%s' "$exclline" | sed -n 's/.*n=\([0-9][0-9]*\).*/\1/p')
+  excl=${excl:-0}
+  sud -u "$user" env DBUS_SESSION_BUS_ADDRESS="$bus" \
+    qdbus org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript labviewprobe >/dev/null 2>&1
+fi
+rm -f "$probe" 2>/dev/null
+
+printf 'LABVIEW_STATUS user=%s idle=%s excl=%s\n' "$user" "$idle_hint" "$excl"
 if [ "$ok" = "1" ]; then
   small="/tmp/labview-small-$sid.jpg"
   rm -f "$small" 2>/dev/null
@@ -118,6 +152,7 @@ async fn sweep(hosts: &[String], state: &SharedState, auth: &SharedAuth) {
                 let entry = guard.entry(host).or_default();
                 entry.last_error = Some(e);
                 entry.unreachable = unreachable;
+                entry.hidden_windows = 0;
             }
         });
     }
@@ -208,11 +243,12 @@ async fn poll_host(
         .ok_or_else(|| ("no status line".to_string(), false))?;
     let header = String::from_utf8_lossy(&stdout[..header_end]).to_string();
 
-    let (user, idle_hint) = parse_status(&header);
+    let (user, idle_hint, hidden_windows) = parse_status(&header);
 
     let mut entry = MachineState {
         user,
         idle_hint,
+        hidden_windows,
         updated: Some(std::time::SystemTime::now()),
         last_error: None,
         ..Default::default()
@@ -238,19 +274,21 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn parse_status(header: &str) -> (Option<String>, Option<bool>) {
+fn parse_status(header: &str) -> (Option<String>, Option<bool>, u32) {
     let mut user = None;
     let mut idle = None;
+    let mut excl = 0u32;
     for kv in header.split_whitespace().skip(1) {
         if let Some((k, v)) = kv.split_once('=') {
             match k {
                 "user" if !v.is_empty() => user = Some(v.to_string()),
                 "idle" => idle = Some(v == "yes"),
+                "excl" => excl = v.parse().unwrap_or(0),
                 _ => {}
             }
         }
     }
-    (user, idle)
+    (user, idle, excl)
 }
 
 fn png_to_jpeg(png: &[u8]) -> Option<Vec<u8>> {

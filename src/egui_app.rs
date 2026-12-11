@@ -190,6 +190,13 @@ impl LabViewApp {
                                 .size(12.0),
                         );
                     }
+                    if m.hidden_windows > 0 {
+                        ui.label(
+                            egui::RichText::new(format!("{} hidden", m.hidden_windows))
+                                .color(egui::Color32::from_rgb(255, 110, 110))
+                                .size(12.0),
+                        );
+                    }
                 });
                 if let Some(err) = &m.last_error {
                     ui.add(
@@ -298,6 +305,7 @@ impl eframe::App for LabViewApp {
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Lab Screens");
+                ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
                 ui.separator();
                 egui::ComboBox::from_id_salt("cols")
                     .selected_text(format!("{} cols", self.cols))
