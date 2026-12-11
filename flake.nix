@@ -36,7 +36,7 @@
 
           app = pkgs.rustPlatform.buildRustPackage {
             pname = "labview";
-            version = "0.2.0";
+            version = "0.3.0";
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
             cargoHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";

@@ -32,6 +32,9 @@ pub struct LabViewApp {
     login_pass: String,
     hide_logged_out: bool,
     hide_off: bool,
+    log_open: bool,
+    /// host -> last seen hidden-window count (only updated on good polls)
+    hidden_log_prev: HashMap<String, i32>,
 }
 
 fn settings_path() -> Option<std::path::PathBuf> {
@@ -57,6 +60,62 @@ fn load_settings() -> (usize, u64, bool, bool) {
         }
     }
     (cols, sweep, hide, hide_off)
+}
+
+fn hidden_log_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".config/labview/hidden.log"))
+}
+
+/// "YYYY-MM-DD HH:MM:SS" local time, no chrono dependency
+fn timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400);
+    // civil-from-days (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        tod / 3600,
+        (tod / 60) % 60,
+        tod % 60
+    )
+}
+
+fn log_hidden_event(host: &str, user: Option<&str>, event: &str, windows: u32) {
+    let Some(p) = hidden_log_path() else { return };
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let host = host.strip_suffix(".bhs.local").unwrap_or(host);
+    let user = user.unwrap_or("-");
+    let line = if event == "STARTED" {
+        format!(
+            "{} {} {} HIDING STARTED windows={}\n",
+            timestamp(),
+            host,
+            user,
+            windows
+        )
+    } else {
+        format!("{} {} {} HIDING STOPPED\n", timestamp(), host, user)
+    };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 fn save_settings(cols: usize, sweep: u64, hide: bool, hide_off: bool) {
@@ -102,6 +161,29 @@ impl LabViewApp {
             login_pass: String::new(),
             hide_logged_out: hide,
             hide_off: hide_off,
+            log_open: false,
+            hidden_log_prev: HashMap::new(),
+        }
+    }
+
+    /// Log hide-from-screencast transitions to ~/.config/labview/hidden.log.
+    /// Only fires on 0->N / N->0 changes between successful polls; hosts with
+    /// errors are skipped so an offline machine doesn't log a false STOPPED.
+    fn check_hidden_transitions(&mut self, snapshot: &[(String, MachineState)]) {
+        for (host, m) in snapshot {
+            if m.last_error.is_some() {
+                continue;
+            }
+            let cur = m.hidden_windows as i32;
+            let prev = self.hidden_log_prev.get(host).copied().unwrap_or(0);
+            if cur != prev {
+                if cur > 0 && prev == 0 {
+                    log_hidden_event(host, m.user.as_deref(), "STARTED", cur as u32);
+                } else if cur == 0 && prev > 0 {
+                    log_hidden_event(host, m.user.as_deref(), "STOPPED", 0);
+                }
+                self.hidden_log_prev.insert(host.clone(), cur);
+            }
         }
     }
 
@@ -287,6 +369,7 @@ impl eframe::App for LabViewApp {
             self.snapshot = guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         }
         let snapshot = self.snapshot.clone();
+        self.check_hidden_transitions(&snapshot);
 
         // collector flagged an ssh auth failure -> offer password login
         if auth::take_failed(&self.auth) && !self.login_dismissed {
@@ -380,6 +463,9 @@ impl eframe::App for LabViewApp {
                 if ui.button("SSH login…").clicked() {
                     self.login_open = true;
                     self.login_dismissed = false;
+                }
+                if ui.button("hidden log").clicked() {
+                    self.log_open = true;
                 }
                 if ui
                     .add(egui::Button::new(
@@ -580,6 +666,36 @@ impl eframe::App for LabViewApp {
             }
         } else if cancelled {
             self.pending = None;
+        }
+
+        if self.log_open {
+            let mut open = true;
+            egui::Window::new("Hidden windows log")
+                .default_size([520.0, 360.0])
+                .open(&mut open)
+                .show(&ctx, |ui| {
+                    let text = hidden_log_path()
+                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .unwrap_or_default();
+                    if text.is_empty() {
+                        ui.label("No hide-from-screencast events logged yet.");
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text).monospace(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            });
+                    }
+                    ui.add_space(4.0);
+                    ui.weak(format!("{}", hidden_log_path().map(|p| p.display().to_string()).unwrap_or_default()));
+                });
+            self.log_open = open;
         }
     }
 }
