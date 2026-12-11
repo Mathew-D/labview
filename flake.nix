@@ -1,10 +1,13 @@
 {
   description = "LabView — lab machine screen monitor";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    crane.url = "github:ipetkov/crane";
+  };
 
   outputs =
-    { self, nixpkgs }:
+    { self, nixpkgs, crane }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAll = nixpkgs.lib.genAttrs systems;
@@ -13,6 +16,7 @@
       packages = forAll (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          craneLib = crane.mkLib pkgs;
 
           # winit dlopens the wayland/xkb libs at runtime; the *-sys crates
           # link some of these at build time. LD_LIBRARY_PATH covers the rest.
@@ -34,15 +38,13 @@
             zlib
           ];
 
-          app = pkgs.rustPlatform.buildRustPackage {
-            pname = "labview";
-            version = "0.3.0";
-            src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
-            cargoHash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+          # crane builds each crate as its own derivation, so deps are
+          # cached in /nix/store and only labview itself rebuilds on changes
+          app = craneLib.buildPackage {
+            src = craneLib.cleanCargoSource ./.;
+            strictDeps = true;
             nativeBuildInputs = [ pkgs.pkg-config ];
             buildInputs = rtLibs;
-            meta.mainProgram = "labview";
           };
         in
         {
