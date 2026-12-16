@@ -238,7 +238,9 @@ impl LabViewApp {
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        if m.user.is_some() {
+                        if m.user.is_some() && m.last_error.is_some() {
+                            "unavailable"
+                        } else if m.user.is_some() {
                             "loading…"
                         } else {
                             "logged out"

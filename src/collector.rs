@@ -48,16 +48,18 @@ idle_hint=$(loginctl show-session "$sid" -p IdleHint --value 2>/dev/null)
 
 mapfile -t socks < <(sud ls "/run/user/$uid/" 2>/dev/null | grep -E '^wayland-[0-9]+$' | sort -V)
 
-shot="/tmp/labview-shot-$sid.png"
-rm -f "$shot" 2>/dev/null
-sud rm -f "$shot" 2>/dev/null
-
 ok=0
-for sock in "${socks[@]}"; do
-  sud -u "$user" env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
-    XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY="$sock" \
-    spectacle -b -n -o "$shot" -f png >/dev/null 2>&1
-  if [ -s "$shot" ]; then ok=1; break; fi
+shot=""
+for format in png jpg; do
+  shot="/tmp/labview-shot-$sid.$format"
+  sud rm -f "$shot" 2>/dev/null
+  for sock in "${socks[@]}"; do
+    sud -u "$user" env DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      XDG_RUNTIME_DIR="/run/user/$uid" WAYLAND_DISPLAY="$sock" \
+      timeout 5s spectacle -b -n -i -o "$shot" >/dev/null 2>&1
+    if [ -s "$shot" ]; then ok=1; break; fi
+  done
+  if [ "$ok" = "1" ]; then break; fi
 done
 
 # count windows the user excluded from screen capture
@@ -264,6 +266,10 @@ async fn poll_host(
         if let Some(jpeg) = jpeg {
             entry.jpeg = Some(Arc::new(jpeg));
         }
+    }
+
+    if entry.user.is_some() && entry.jpeg.is_none() {
+        entry.last_error = Some("screen capture failed".to_string());
     }
 
     state.write().await.insert(host.to_string(), entry);
